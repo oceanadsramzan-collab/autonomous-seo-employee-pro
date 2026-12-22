@@ -1,0 +1,6 @@
+{
+  "name": "Autonomous SEO Employee Pro",
+  "description": "Evidence-driven autonomous SEO audit, crawling, technical analysis, internal linking, topic clustering, reporting, and Gemini multi-specialist workspace.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
