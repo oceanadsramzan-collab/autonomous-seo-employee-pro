@@ -1,4 +1,9 @@
-import { research } from './server/seo/research.ts';
+import { researchContext } from './server/seo/workspace.ts';
+import { registerWorkspace, workspaceStore } from './server/seo/workspace-routes.ts';
+import 'dotenv/config';
+import { executeAdaptive } from './server/seo/agent-core.ts';
+import { registerWordPress } from './server/seo/wordpress.ts';
+import { research, chooseResearchTool } from './server/seo/research.ts';
 import crypto from 'crypto';
 import express from 'express';
 import fs from 'fs';
@@ -29,7 +34,21 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
 
 app.set('trust proxy', 1);
+
+// Private deployment gate. All API and static routes require authentication when configured.
+const accessToken=process.env.SEO_ACCESS_TOKEN?.trim();
+if(process.env.NODE_ENV==='production' && (!accessToken || accessToken.length<24)) throw Error('Production requires SEO_ACCESS_TOKEN (at least 24 characters).');
+app.use((req,res,next)=>{
+ if(!accessToken)return next();
+ const expected=Buffer.from('Basic '+Buffer.from('seo:'+accessToken).toString('base64'));
+ const actual=Buffer.from(req.headers.authorization||'');
+ if(actual.length!==expected.length||!crypto.timingSafeEqual(actual,expected)){res.set('WWW-Authenticate','Basic realm="SEO Workspace"');return res.status(401).send('Authentication required');}
+ if(req.method!=='GET' && req.method!=='HEAD' && req.headers['sec-fetch-site']==='cross-site')return res.status(403).json({error:'Cross-site request denied'});
+ next();
+});
 app.use(express.json({ limit: '15mb' }));
+registerWordPress(app);
+registerWorkspace(app);
 
 // In-memory store for active crawl jobs and recent audits (also mirrored client-side in localStorage)
 interface StoredJob {
@@ -56,7 +75,7 @@ function storeAudit(audit: AuditResult): void {
 app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
-    geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+    geminiConfigured: Boolean((process.env.GEMINI_API_KEY?.trim() || process.env.SEO_GEMINI_API_KEY?.trim())),
     pageSpeedKeyConfigured: Boolean(process.env.PAGESPEED_API_KEY?.trim()),
     maxCrawlPages: 200,
     readOnlyDefault: true,
@@ -408,6 +427,19 @@ app.post('/api/seo/research', async (req,res) => {
   catch(e){res.status(502).json({error:e instanceof Error?e.message:'Research failed'});}
 });
 
+app.post('/api/seo/agent-run', async (req,res)=>{
+ const p=z.object({auditId:z.string(),target:z.string().max(500).default(''),projectId:z.string().regex(/^[a-zA-Z0-9_-]{1,100}$/).optional(),tools:z.array(z.enum(['keywords','competitors','backlinks','plan'])).min(1).max(4)}).safeParse(req.body);
+ if(!p.success)return res.status(400).json({error:'Invalid agent request'});
+ const audit=auditStore.get(p.data.auditId);if(!audit)return res.status(404).json({error:'Run a fresh audit first'});
+ let context:unknown;
+ if(p.data.projectId){if((process.env.SEO_ACCESS_TOKEN?.trim().length||0)<24)return res.status(403).json({error:'Private workspace requires access token'});try{const project=workspaceStore().read(p.data.projectId);if(!project)return res.status(404).json({error:'Save project in Settings first'});context=researchContext(project,p.data.target+' '+p.data.tools.join(' '));}catch{return res.status(400).json({error:'Unable to load project context'});}}
+ const controller=new AbortController();res.on('close',()=>controller.abort());
+ res.set({'Content-Type':'application/x-ndjson','Cache-Control':'no-store','X-Accel-Buffering':'no'});res.flushHeaders();
+ const emit=(event:object)=>{if(!res.destroyed)res.write(JSON.stringify(event)+'\n');};
+ try { const result=await executeAdaptive([...new Set(p.data.tools)].map(kind=>({name:kind,description:kind,run:(target:string)=>research(audit,kind,target,context)})),p.data.target,(remaining,history)=>chooseResearchTool(p.data.target,remaining,history,context),emit,controller.signal);
+ emit({status:'finished',summary:result.status}); } catch { emit({status:'failed',error:'Agent execution failed'}); } finally { if(!res.destroyed)res.end(); }
+});
+
 // Gemini SEO Assistant Chat
 const ChatSchema = z.object({
   question: z.string().min(1).max(3000),
@@ -494,6 +526,7 @@ async function start() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
+    if (!fs.existsSync(path.join(distDir,'index.html'))) throw Error('Production build missing; run npm run build first.');
     if (fs.existsSync(distDir)) {
       app.use(express.static(distDir));
       app.get('*', (req, res, next) => {
